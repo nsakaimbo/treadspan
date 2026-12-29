@@ -15,7 +15,11 @@ final class BluetoothManager: NSObject {
     private(set) var automatic = UserDefaults.standard.bool(forKey: automaticKey)
     private(set) var selected = UserDefaults.standard.string(forKey: deviceKey).flatMap(UUID.init(uuidString:))
     private(set) var candidates: [CBPeripheral] = []
-    private(set) var status = "Ready to sync"
+    private(set) var status = "Ready to sync" {
+        didSet { SyncLog.record(status) }
+    }
+    private(set) var lastCheck: String?
+    private var receivedSession = false
     private(set) var busy = false
     var receive: ((Session) -> Bool)?
 
@@ -23,6 +27,7 @@ final class BluetoothManager: NSObject {
     private var device: CBPeripheral?
     private var manual = false
     private(set) var enabling = false
+    private var resubscribing = false
     private var refreshOnDisconnect = false
     private var retryAfterFailure = false
     private var timeout: Task<Void, Never>?
@@ -38,16 +43,20 @@ final class BluetoothManager: NSObject {
 
     func start(automatically: Bool) {
         guard !busy else { return }
+        SyncLog.record("Manual check requested")
+        lastCheck = nil
         enabling = automatically && selected == nil
         if automatically && selected != nil { setAutomatic(true) }
         manual = true
         candidates.removeAll()
         retry?.cancel()
-        if let device, device.state == .connected || device.state == .disconnecting {
+        if let device, device.state != .disconnected {
             // Manual refresh also works with firmware that only sends once per connection.
             refreshOnDisconnect = true
             busy = true
-            if device.state == .connected { central.cancelPeripheralConnection(device) }
+            status = "Reconnecting to TreadSpan…"
+            armTimeout()
+            if device.state != .disconnecting { central.cancelPeripheralConnection(device) }
         } else {
             connectOrScan()
         }
@@ -66,6 +75,7 @@ final class BluetoothManager: NSObject {
 
     func stop(forget: Bool = false) {
         setAutomatic(false)
+        lastCheck = nil
         manual = false
         enabling = false
         refreshOnDisconnect = false
@@ -92,25 +102,49 @@ final class BluetoothManager: NSObject {
     private func connectOrScan() {
         guard wantsConnection, central.state == .poweredOn else { return }
         timeout?.cancel()
+        receivedSession = false
+        resubscribing = false
         if let selected, let known = central.retrievePeripherals(withIdentifiers: [selected]).first {
             connect(known)
         } else {
-            busy = !automatic
+            busy = manual
             status = "Looking for TreadSpan…"
             central.scanForPeripherals(withServices: [service])
         }
-        if !automatic {
-            timeout = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(15)) } catch { return }
-                guard let self else { return }
-                central.stopScan()
-                if let device { central.cancelPeripheralConnection(device) }
-                device = nil
-                manual = false
-                busy = false
-                if candidates.isEmpty { enabling = false }
-                status = candidates.isEmpty ? "Device unavailable. Try again." : "Choose your TreadSpan"
+        if manual { armTimeout() }
+    }
+
+    // Bound a user-initiated check and each stage of an active transfer.
+    // A background connection request itself must be allowed to wait for range.
+    private func armTimeout() {
+        timeout?.cancel()
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            self?.timedOut()
+        }
+    }
+
+    private func timedOut() {
+        busy = false
+        manual = false
+        refreshOnDisconnect = false
+        if !candidates.isEmpty {
+            central.stopScan()
+            status = "Choose your TreadSpan"
+            return
+        }
+        enabling = false
+        lastCheck = "Sync timed out. Check that your TreadSpan is powered on and nearby."
+        if automatic {
+            if let device, device.state == .connected {
+                central.cancelPeripheralConnection(device)
             }
+            status = "Waiting for your TreadSpan"
+        } else {
+            central.stopScan()
+            if let device { central.cancelPeripheralConnection(device) }
+            device = nil
+            status = "Device unavailable. Try again."
         }
     }
 
@@ -118,8 +152,8 @@ final class BluetoothManager: NSObject {
         central.stopScan()
         device = peripheral
         peripheral.delegate = self
-        status = "Waiting for your TreadSpan"
-        busy = !automatic
+        status = manual ? "Connecting to TreadSpan…" : "Waiting for your TreadSpan"
+        busy = manual
         switch peripheral.state {
         case .connected: discover(peripheral)
         case .disconnected: central.connect(peripheral)
@@ -130,11 +164,13 @@ final class BluetoothManager: NSObject {
 
     private func discover(_ peripheral: CBPeripheral) {
         busy = true
+        armTimeout()
         status = "Connected · Checking sessions…"
         peripheral.discoverServices([service])
     }
 
     private func fail(_ message: String) {
+        lastCheck = message
         status = message
         busy = false
         timeout?.cancel()
@@ -145,6 +181,7 @@ final class BluetoothManager: NSObject {
 
     private func lost(_ peripheral: CBPeripheral, failed: Bool) {
         guard device === peripheral else { return }
+        SyncLog.record(failed ? "Connection failed" : "Disconnected")
         device = nil
         timeout?.cancel()
         busy = false
@@ -153,7 +190,7 @@ final class BluetoothManager: NSObject {
             connectOrScan()
             return
         }
-        if manual { status = "Disconnected. Please retry." }
+        if manual { lastCheck = "Disconnected. Please retry." }
         manual = false
         guard automatic, central.state == .poweredOn else { return }
         if failed || retryAfterFailure {
@@ -270,7 +307,13 @@ extension BluetoothManager: @preconcurrency CBPeripheralDelegate {
         }
         if !data.isNotifying {
             peripheral.setNotifyValue(true, for: data)
+        } else if manual {
+            // iOS may keep the physical link alive across a logical reconnect.
+            // A fresh subscription asks the logger to replay its queue.
+            resubscribing = true
+            peripheral.setNotifyValue(false, for: data)
         } else {
+            timeout?.cancel()
             busy = false
             status = "Connected · Listening for walks"
         }
@@ -279,7 +322,14 @@ extension BluetoothManager: @preconcurrency CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard peripheral === device, characteristic.uuid == dataID else { return }
-        if error != nil || !characteristic.isNotifying { fail("Couldn’t subscribe to sessions.") }
+        if error == nil, resubscribing, !characteristic.isNotifying {
+            resubscribing = false
+            peripheral.setNotifyValue(true, for: characteristic)
+        } else if error != nil || !characteristic.isNotifying {
+            fail("Couldn’t subscribe to sessions.")
+        } else {
+            SyncLog.record("Subscribed")
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -287,6 +337,9 @@ extension BluetoothManager: @preconcurrency CBPeripheralDelegate {
         guard error == nil, let packet = characteristic.value else { return fail("Session transfer failed.") }
         if packet == Data([0xff]) {
             timeout?.cancel()
+            lastCheck = receivedSession ? "Transfer complete" : "No new completed sessions on TreadSpan"
+            SyncLog.record(receivedSession ? "Batch complete" : "Empty queue")
+            receivedSession = false
             manual = false
             busy = false
             status = automatic ? "Connected · Listening for walks" : "Session check complete"
@@ -300,6 +353,8 @@ extension BluetoothManager: @preconcurrency CBPeripheralDelegate {
         }
         guard receive?(session) == true else { return fail("Transfer interrupted. Session retained.") }
         busy = true
+        receivedSession = true
+        armTimeout()
         status = "Receiving sessions…"
         peripheral.writeValue(Data([0x01]), for: confirm, type: .withResponse)
     }

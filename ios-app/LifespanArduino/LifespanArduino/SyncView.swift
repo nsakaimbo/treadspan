@@ -11,6 +11,9 @@ struct SyncView: View {
                 Section {
                     Label(bluetooth.status, systemImage: "antenna.radiowaves.left.and.right")
                         .accessibilityIdentifier("syncStatus")
+                    if let result = bluetooth.lastCheck, !bluetooth.busy {
+                        Text(result).font(.footnote).foregroundStyle(.secondary)
+                    }
                     if let selected = bluetooth.selected {
                         LabeledContent("TreadSpan", value: String(selected.uuidString.prefix(8)))
                     }
@@ -23,7 +26,7 @@ struct SyncView: View {
                     ))
                     .disabled(sync.requestingAccess || (bluetooth.busy && !bluetooth.automatic && !bluetooth.enabling))
 
-                    Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
+                    Button(bluetooth.busy ? "Syncing…" : "Sync Now", systemImage: "arrow.triangle.2.circlepath") {
                         start(automatic: bluetooth.automatic)
                     }
                     .disabled(sync.requestingAccess || bluetooth.busy)
@@ -52,7 +55,7 @@ struct SyncView: View {
 
                 Section("Apple Health") {
                     if let message = sync.healthMessage { Text(message).foregroundStyle(.secondary) }
-                    LabeledContent("Pending sessions", value: sync.pending.count.formatted())
+                    LabeledContent("Waiting for Apple Health", value: sync.pending.count.formatted())
                     if let date = sync.lastSync {
                         LabeledContent("Last saved") { Text(date, format: .dateTime.month().day().hour().minute()) }
                     }
