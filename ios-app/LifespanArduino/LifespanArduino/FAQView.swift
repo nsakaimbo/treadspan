@@ -37,7 +37,7 @@ struct FAQView: View {
         FAQItem(
             question: "Is any information shared with 3rd Parties?",
             answer: AnyView(
-                Text("Absolutely not. The app does not report any information to 3rd parties. All information is stored in Apple HealthKit.")
+                Text("TreadSpan keeps pending sessions in protected storage on this phone until Apple Health accepts them. It does not send them to third-party services.")
             )
         ),
         FAQItem(
