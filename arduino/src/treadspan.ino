@@ -20,6 +20,8 @@
 #include <WiFiUdp.h>
 #include <NimBLEDevice.h>
 #include <EEPROM.h>
+#include <mutex>
+#include "SessionTransfer.h"
 #include <sys/time.h>
 #include <time.h>
 #include "TreadmillDevice.h"
@@ -186,9 +188,9 @@ NimBLECharacteristic* dataCharacteristic = nullptr;
 NimBLECharacteristic* confirmCharacteristic = nullptr;
 bool isMobileAppConnected = false;
 bool isMobileAppSubscribed = false;
-bool haveNotifiedMobileAppOfFirstSession = false;
-
-int currentSessionIndex = 0;
+// NimBLE callbacks and the Arduino loop can run on different cores.
+std::mutex sessionMutex;
+SessionTransfer transfer;
 int sessionsStored = 0;
 bool clearedSessions = false;
 bool areWifiCredentialsSet = false;
@@ -471,7 +473,7 @@ uint32_t getSessionCountFromEEPROM() {
   count |= (EEPROM.read(SESSIONS_START_INDEX + 2) << 8);
   count |= EEPROM.read(SESSIONS_START_INDEX + 3);
 
-  if (count >= MAX_SESSIONS) {
+  if (count > MAX_SESSIONS) {
     count = 0;
     Debug.println("DETECTED UNINITED EEPROM");
   }
@@ -567,6 +569,7 @@ void printAllSessionsInEEPROM() {
 }
 
 void recordSessionToEEPROM(TreadmillSession session) {
+  std::lock_guard<std::mutex> lock(sessionMutex);
   uint32_t count = getSessionCountFromEEPROM();
   if (count >= MAX_SESSIONS) {
     Debug.println("EEPROM is full. Cannot store more sessions.");
@@ -1126,14 +1129,16 @@ class MyServerCallbacks : public NimBLEServerCallbacks {
    */
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
     isMobileAppConnected = true;
-    haveNotifiedMobileAppOfFirstSession = false;
     Debug.println(">> Mobile app connected!");
   }
 
   void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
     isMobileAppConnected = false;
     isMobileAppSubscribed = false;
-    haveNotifiedMobileAppOfFirstSession = false;
+    {
+      std::lock_guard<std::mutex> lock(sessionMutex);
+      transfer.unsubscribe(connInfo.getConnHandle());
+    }
     Debug.println(F(">> Mobile app disconnected."));
     delay(500);
     pServer->startAdvertising();
@@ -1144,10 +1149,13 @@ class MyServerCallbacks : public NimBLEServerCallbacks {
 // Characteristic callbacks for the data characteristic
 class DataCharacteristicCallbacks : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo, uint16_t subValue) override {
+    std::lock_guard<std::mutex> lock(sessionMutex);
     if (subValue == 0) {
+      transfer.unsubscribe(connInfo.getConnHandle());
       isMobileAppSubscribed = false;
       Debug.println(" << Mobile app unsubscribed");
     } else {
+      transfer.subscribe(connInfo.getConnHandle());
       isMobileAppSubscribed = true;
       Debug.printf("  >> Mobile app SUBSCRIBED, %d\n", subValue);
     }
@@ -1176,22 +1184,12 @@ class DataCharacteristicCallbacks : public NimBLECharacteristicCallbacks {
 // ---------------------------------------------------------------------------
 // BLE Confirmation Characteristic Callback
 // ---------------------------------------------------------------------------
-void indicateNextSession();
-
-// Callback for the confirmation characteristic
 class ConfirmCallback : public NimBLECharacteristicCallbacks {
-  void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
-    std::string rawValue = pCharacteristic->getValue();
-    String rxValue = String(rawValue.c_str());
-
-    Debug.print("ConfirmCallback::onWrite got bytes: ");
-    for (int i = 0; i < rxValue.length(); i++) {
-      Debug.printf("%02X ", rxValue[i]);
-    }
-    Debug.println();
-
-    if (rxValue.length() > 0 && rxValue[0] == 0x01) {
-      indicateNextSession();
+  void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo& connInfo) override {
+    const auto value = characteristic->getValue();
+    if (value.size() == 1 && value[0] == 0x01) {
+      std::lock_guard<std::mutex> lock(sessionMutex);
+      transfer.acknowledge(connInfo.getConnHandle());
     }
   }
 };
@@ -1233,24 +1231,35 @@ class TimeWriteCallbacks : public NimBLECharacteristicCallbacks {
 // ---------------------------------------------------------------------------
 // Indicate (Notify) Next Session
 // ---------------------------------------------------------------------------
-void indicateNextSession() {
-  uint32_t totalSessions = getSessionCountFromEEPROM();
-  if (currentSessionIndex >= (int)totalSessions) {
-    setSessionCountInEEPROM(0);
-    EEPROM.commit();
-    currentSessionIndex = 0;
-    //haveNotifiedMobileAppOfFirstSession = false;
-
-    // Send a done marker
-    uint8_t donePayload[1] = { 0xFF };
-    dataCharacteristic->setValue(donePayload, 1);
-    dataCharacteristic->notify();
-    Debug.println("All sessions indicated, cleared/set done marker.");
-    return;
+void processSessionTransfer() {
+  using Action = SessionTransfer::Action;
+  Action action;
+  TreadmillSession s;
+  uint16_t handle;
+  {
+    std::lock_guard<std::mutex> lock(sessionMutex);
+    action = transfer.next(sessionsStored, millis());
+    if (action == Action::Idle) return;
+    handle = transfer.handle();
+    if (action == Action::Send) {
+      s = readSessionFromEEPROM(transfer.sessionIndex());
+    } else if (action == Action::Done && sessionsStored > 0) {
+      setSessionCountInEEPROM(0);
+      Debug.println("Session batch acknowledged and cleared.");
+    }
   }
 
-  // Read next session from EEPROM
-  TreadmillSession s = readSessionFromEEPROM(currentSessionIndex);
+  // Never hold the storage lock across calls into NimBLE.
+  if (action == Action::Disconnect) {
+    Debug.println("Session ACK timed out. Retaining queue for reconnect.");
+    pServer->disconnect(handle);
+    return;
+  }
+  if (action == Action::Done) {
+    const uint8_t done = 0xFF;
+    if (!dataCharacteristic->notify(&done, 1, handle)) pServer->disconnect(handle);
+    return;
+  }
 
   // Prepare 12-byte packet in big-endian
   uint8_t payload[12];
@@ -1267,10 +1276,11 @@ void indicateNextSession() {
   payload[10] = (s.steps >> 8) & 0xFF;
   payload[11] = s.steps & 0xFF;
 
-  dataCharacteristic->setValue(payload, 12);
-  dataCharacteristic->notify();
-  Debug.printf(">> Notifying session %d\n", currentSessionIndex);
-  currentSessionIndex++;
+  Debug.println("Notifying subscribed phone of a session.");
+  if (!dataCharacteristic->notify(payload, sizeof(payload), handle)) {
+    Debug.println("Session notification failed. Retaining queue for reconnect.");
+    pServer->disconnect(handle);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1435,12 +1445,7 @@ void loop() {
     }
   #endif
 
-  if (isMobileAppConnected && isMobileAppSubscribed && !haveNotifiedMobileAppOfFirstSession) {
-    haveNotifiedMobileAppOfFirstSession = true;
-    currentSessionIndex = 0;
-    Debug.printf("Mobile App subscribed, sending first session...\n");
-    indicateNextSession();
-  }
+  processSessionTransfer();
 
   treadmillDevice->loopHandler();
 
